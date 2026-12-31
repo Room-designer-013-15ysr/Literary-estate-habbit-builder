@@ -1,37 +1,42 @@
 
-name: Build Literary Estate IPA
+name: Build Literary Estate 3D IPA
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
     paths:
       - 'Estate.swift'
       - '.github/workflows/build.yml'
 
+concurrency:
+  group: literary-estate-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: macos-15 intel
-    timeout-minutes: 20
+    runs-on: macos-15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout latest source
         uses: actions/checkout@v4
 
-      - name: Verify updated source
+      - name: Verify 3D update
         run: |
           git log -1 --oneline
-          grep -q "EstateRoomScene" Estate.swift
+          grep -q "import SceneKit" Estate.swift
+          grep -q "struct EstateRoom3D" Estate.swift
           grep -q "mansionMap" Estate.swift
-          echo "Mansion update source confirmed."
+          echo "Version 1.2 source verified."
 
-      - name: Compile and package IPA
+      - name: Compile and package
         shell: bash
         run: |
           set -euxo pipefail
 
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          BUILD_NUMBER=$((1000 + GITHUB_RUN_NUMBER))
+          BUILD_NUMBER=$((2000 + GITHUB_RUN_NUMBER))
+          IPA="LiteraryEstate-v1.2-build-${BUILD_NUMBER}.ipa"
 
           rm -rf Payload
           mkdir -p Payload/LiteraryEstate.app
@@ -42,6 +47,9 @@ jobs:
             -O \
             -target arm64-apple-ios18.0 \
             -sdk "$SDK" \
+            -framework SceneKit \
+            -framework SwiftUI \
+            -framework UIKit \
             Estate.swift \
             -o Payload/LiteraryEstate.app/LiteraryEstate
 
@@ -69,7 +77,7 @@ jobs:
               <string>$BUILD_NUMBER</string>
 
               <key>CFBundleShortVersionString</key>
-              <string>1.1</string>
+              <string>1.2</string>
 
               <key>CFBundleInfoDictionaryVersion</key>
               <string>6.0</string>
@@ -112,12 +120,15 @@ jobs:
           codesign --force --sign - Payload/LiteraryEstate.app
           codesign --verify --verbose Payload/LiteraryEstate.app
 
-          zip -qry "LiteraryEstate-v1.1-build-${BUILD_NUMBER}.ipa" Payload
+          zip -qry "$IPA" Payload
 
-          unzip -t "LiteraryEstate-v1.1-build-${BUILD_NUMBER}.ipa"
+          unzip -t "$IPA"
+          test -s "$IPA"
+          shasum -a 256 "$IPA"
 
       - name: Upload new IPA
         uses: actions/upload-artifact@v4
         with:
-          name: LiteraryEstate-v1.1-${{ github.run_number }}
-          path: LiteraryEstate-v1.1-build-*.ipa
+          name: LiteraryEstate-v1.2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: LiteraryEstate-v1.2-build-*.ipa
+          if-no-files-found: error
