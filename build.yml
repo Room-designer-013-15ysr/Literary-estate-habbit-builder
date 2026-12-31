@@ -1,0 +1,164 @@
+name: Build Literary Estate 3D IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Estate.swift'
+      - 'AppIcon.png'
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: literary-estate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout latest source
+        uses: actions/checkout@v4
+
+      - name: Verify 3D source and app icon
+        run: |
+          git log -1 --oneline
+          grep -q 'import SceneKit' Estate.swift
+          grep -q 'struct EstateRoom3D' Estate.swift
+          grep -q 'mansionMap' Estate.swift
+          test -s AppIcon.png
+
+      - name: Compile and package IPA
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          BUILD_NUMBER=$((3000 + GITHUB_RUN_NUMBER))
+          IPA="LiteraryEstate-v1.2.1-build-${BUILD_NUMBER}.ipa"
+          APP="$PWD/Payload/LiteraryEstate.app"
+
+          rm -rf Payload Assets.xcassets
+          mkdir -p "$APP" Assets.xcassets/AppIcon.appiconset
+
+          # Compile the app for iPadOS 18.0 and later.
+          xcrun --sdk iphoneos swiftc \
+            -swift-version 5 \
+            -parse-as-library \
+            -O \
+            -target arm64-apple-ios18.0 \
+            -sdk "$SDK" \
+            -framework SceneKit \
+            -framework SwiftUI \
+            -framework UIKit \
+            Estate.swift \
+            -o "$APP/LiteraryEstate"
+
+          # Create a universal iOS/iPadOS app icon asset catalog.
+          sips -s format png -z 1024 1024 AppIcon.png \
+            --out Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          cat > Assets.xcassets/Contents.json <<'JSON'
+          {"info":{"author":"xcode","version":1}}
+          JSON
+          cat > Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSON'
+          {
+            "images": [
+              {
+                "filename": "AppIcon.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": { "author": "xcode", "version": 1 }
+          }
+          JSON
+
+          # Generate the compiled icon assets and their Info.plist entries.
+          xcrun --sdk iphoneos actool Assets.xcassets \
+            --compile "$APP" \
+            --platform iphoneos \
+            --minimum-deployment-target 18.0 \
+            --target-device ipad \
+            --app-icon AppIcon \
+            --output-partial-info-plist "$PWD/icon-info.plist" \
+            --output-format human-readable-text \
+            --warnings --notices
+
+          cat > "$APP/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleIdentifier</key>
+              <string>com.literaryestate.chronicle</string>
+              <key>CFBundleName</key>
+              <string>LiteraryEstate</string>
+              <key>CFBundleDisplayName</key>
+              <string>Literary Estate</string>
+              <key>CFBundleExecutable</key>
+              <string>LiteraryEstate</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleVersion</key>
+              <string>$BUILD_NUMBER</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.2.1</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>MinimumOSVersion</key>
+              <string>18.0</string>
+              <key>LSRequiresIPhoneOS</key>
+              <true/>
+              <key>CFBundleSupportedPlatforms</key>
+              <array><string>iPhoneOS</string></array>
+              <key>UIDeviceFamily</key>
+              <array><integer>2</integer></array>
+              <key>NSCameraUsageDescription</key>
+              <string>Capture private evidence for completed quests.</string>
+              <key>UILaunchScreen</key>
+              <dict/>
+              <key>UISupportedInterfaceOrientations~ipad</key>
+              <array>
+                  <string>UIInterfaceOrientationPortrait</string>
+                  <string>UIInterfaceOrientationPortraitUpsideDown</string>
+                  <string>UIInterfaceOrientationLandscapeLeft</string>
+                  <string>UIInterfaceOrientationLandscapeRight</string>
+              </array>
+          </dict>
+          </plist>
+          PLIST
+
+          # Merge Apple's generated icon metadata before signing.
+          python3 - "$APP/Info.plist" icon-info.plist <<'PY'
+          import plistlib
+          import sys
+          base_path, icon_path = sys.argv[1:]
+          with open(base_path, "rb") as f:
+              base = plistlib.load(f)
+          with open(icon_path, "rb") as f:
+              icon = plistlib.load(f)
+          assert "CFBundleIcons" in icon or "CFBundleIcons~ipad" in icon, "Missing compiled icon metadata"
+          base.update(icon)
+          with open(base_path, "wb") as f:
+              plistlib.dump(base, f)
+          PY
+
+          plutil -lint "$APP/Info.plist"
+          test -s "$APP/Assets.car"
+
+          codesign --force --sign - "$APP"
+          codesign --verify --verbose "$APP"
+
+          zip -qry "$IPA" Payload
+          unzip -t "$IPA"
+          test -s "$IPA"
+          shasum -a 256 "$IPA"
+
+      - name: Upload new IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiteraryEstate-v1.2.1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: LiteraryEstate-v1.2.1-build-*.ipa
+          if-no-files-found: error
