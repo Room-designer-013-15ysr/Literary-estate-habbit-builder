@@ -76,7 +76,9 @@ def package(asset, alias):
         write_file(OUT / (alias + ".usdz"), chosen["url"])
         return
     with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp)
+        # macOS may expose its temporary directory through /var, a symlink
+        # to /private/var. Resolve BOTH sides of the containment comparison.
+        root = Path(temp).resolve()
         model = root / chosen["url"].split("?")[0].rsplit("/", 1)[-1]
         write_file(model, chosen["url"])
         includes = chosen.get("include") or {}
