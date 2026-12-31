@@ -1,47 +1,43 @@
 
-
-
     
   
-name: Build Literary Estate Exploration IPA
-
+name: Build Literary Estate IPA
 on:
   workflow_dispatch:
   push:
-    paths:
-      - 'Estate.swift'
-      - 'AppIcon.png'
-      - 'fetch_assets.py'
-      - '.github/workflows/build.yml'
-
+    branches: [main]
+permissions:
+  contents: read
 concurrency:
   group: literary-estate-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 40
-
+    timeout-minutes: 45
     steps:
-      - name: Checkout latest source
-        uses: actions/checkout@v4
-
-      - name: Verify 3D source and app icon
+      - uses: actions/checkout@v4
+      - name: Verify source and assets script
         run: |
           git log -1 --oneline
-          grep -q 'import SceneKit' Estate.swift
-          grep -q 'struct EstateRoom3D' Estate.swift
-          grep -q 'struct EstateExplorer' Estate.swift
+          test -s Estate.swift
           test -s fetch_assets.py
           test -s AppIcon.png
-
-      - name: Prepare asset packaging
-        uses: actions/setup-python@v5
+          grep -q 'struct EstateExplorer' Estate.swift
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      - name: Install USD tooling
-        run: python -m pip install usd-core
-
-
+      - name: Download and package real furniture
+        run: |
+          python -m pip install usd-core
+          python fetch_assets.py EstateAssets
+          for file in sofa.usdz chair.usdz desk.usdz bookcase.usdz cabinet.usdz tea.usdz wood_floor.jpg walnut.jpg plaster.jpg; do
+            test -s "EstateAssets/$file"
+          done
+      - name: Compile native iPad app
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euxo pipefail
+          mkdir -p Payload/LiteraryEstate.app Assets.xcassets/AppIcon.appiconset
+          APP="$PWD/Payload/LiteraryEstate.app"
