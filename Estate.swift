@@ -8,6 +8,18 @@ struct Quest: Identifiable, Codable, Hashable {
     var group: String
     var points: Int
     var photo: Bool
+    var weekdays: [Int]? = nil
+}
+struct HabitRoutine: Codable, Identifiable {
+    var id = UUID().uuidString
+    var title: String
+    var bonus: Int = 20
+}
+struct AuthorProfile: Codable, Equatable {
+    var skin = 1
+    var hair = 0
+    var outfit = 0
+    var style = 0
 }
 struct Entry: Codable, Identifiable {
     var id = UUID().uuidString
@@ -69,6 +81,8 @@ let defaultQuests: [Quest] = [
     .init(title:"Brush teeth before bed",group:"Evening",points:10,photo:false)
 ]
 struct Ledger: Codable {
+    var routines: [HabitRoutine]? = nil
+    var author: AuthorProfile? = nil
     var quills = 0
     var quests = defaultQuests
     var days: [String:Day] = [:]
@@ -87,6 +101,7 @@ struct Ledger: Codable {
         folder = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("LiteraryEstate",isDirectory:true)
         try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
         if let data = try? Data(contentsOf:folder.appendingPathComponent("ledger.json")), let result = try? JSONDecoder().decode(Ledger.self,from:data) { ledger=result }
+        if ledger.routines == nil { ledger.routines = [.init(id:"Morning",title:"Morning"),.init(id:"Evening",title:"Evening")] }
         refresh()
     }
     func key(_ date: Date) -> String {
@@ -99,7 +114,27 @@ struct Ledger: Codable {
         do { let data=try JSONEncoder().encode(ledger); try data.write(to:folder.appendingPathComponent("ledger.json"),options:.atomic) }
         catch { message="Could not save progress: "+error.localizedDescription }
     }
-    var day: Day { ledger.days[today] ?? Day(planned:ledger.quests) }
+    var routines: [HabitRoutine] { ledger.routines ?? [] }
+    func scheduled(_ date: Date) -> [Quest] {
+        let weekday=calendar.component(.weekday,from:date)
+        return ledger.quests.filter { $0.weekdays?.contains(weekday) ?? true }
+    }
+    var day: Day { ledger.days[today] ?? Day(planned:scheduled(Date())) }
+    func updatePlan() {
+        var d=day
+        let completed=d.planned.filter { q in d.entries.contains { $0.quest == q.id } }
+        d.planned=completed+scheduled(Date()).filter { q in !completed.contains { $0.id==q.id } }
+        ledger.days[today]=d;save()
+    }
+    func upsert(_ q:Quest) { ledger.quests.removeAll{$0.id==q.id};ledger.quests.append(q);updatePlan() }
+    func upsertRoutine(_ r:HabitRoutine) {
+        var rs=routines;rs.removeAll{$0.id==r.id};rs.append(r);ledger.routines=rs;save()
+    }
+    func removeRoutine(_ r:HabitRoutine) {
+        ledger.routines=routines.filter{$0.id != r.id}
+        for i in ledger.quests.indices where ledger.quests[i].group==r.id {ledger.quests[i].group="Daytime"}
+        updatePlan()
+    }
     var sale: Bool {
         var h=ledger.seed
         for b in today.utf8 { h=(h ^ UInt64(b)) &* 1099511628211 }
@@ -115,7 +150,7 @@ struct Ledger: Codable {
             var cursor=first
             while key(cursor)<current {
                 let k=key(cursor)
-                var d=ledger.days[k] ?? Day(planned:ledger.quests)
+                var d=ledger.days[k] ?? Day(planned:scheduled(cursor))
                 if !d.settled {
                     if k>=start && !d.rest && !d.planned.isEmpty {
                         let count=d.planned.filter{ q in d.entries.contains{$0.quest==q.id} }.count
@@ -129,7 +164,7 @@ struct Ledger: Codable {
                 cursor=next
             }
         }
-        if ledger.days[current]==nil { ledger.days[current]=Day(planned:ledger.quests) }
+        if ledger.days[current]==nil { ledger.days[current]=Day(planned:scheduled(Date())) }
         if ledger.lastDay==nil || ledger.lastDay!<current { ledger.lastDay=current }
         save()
     }
@@ -147,10 +182,11 @@ struct Ledger: Codable {
         }
         d.entries.append(Entry(quest:q.id,title:q.title,date:now,photo:filename,points:q.points))
         ledger.quills+=q.points
-        for group in ["Morning","Evening"] {
+        for routine in routines {
+            let group=routine.id
             let qs=d.planned.filter{$0.group==group}
             if !qs.isEmpty && qs.allSatisfy({ q in d.entries.contains{$0.quest==q.id}}) && !d.bonuses.contains(group) {
-                d.bonuses.insert(group);ledger.quills+=20
+                d.bonuses.insert(group);ledger.quills+=routine.bonus
             }
         }
         if !d.planned.isEmpty && d.planned.allSatisfy({q in d.entries.contains{$0.quest==q.id}}) && !d.bonuses.contains("All") {
@@ -165,8 +201,8 @@ struct Ledger: Codable {
     }
     func owns(_ item: Item,room:Int)->Bool { ledger.purchases.contains{$0.item==item.name && (item.book || $0.room==room)} }
     func restToggle() { refresh(); var d=day;guard !d.settled else{return};d.rest.toggle();ledger.days[today]=d;save() }
-    func add(_ q: Quest) { ledger.quests.append(q);var d=day;d.planned.append(q);ledger.days[today]=d;save() }
-    func remove(_ q: Quest) { ledger.quests.removeAll{$0.id==q.id};var d=day;d.planned.removeAll{$0.id==q.id};ledger.days[today]=d;save() }
+    func add(_ q: Quest) { upsert(q) }
+    func remove(_ q: Quest) { ledger.quests.removeAll{$0.id==q.id};updatePlan() }
 }
 struct Camera: UIViewControllerRepresentable {
     var completion:(UIImage?)->Void
@@ -186,234 +222,78 @@ let gold=Color(red:0.83,green:0.69,blue:0.43)
 let ink=Color(red:0.10,green:0.14,blue:0.13)
 let panel=Color(red:0.17,green:0.23,blue:0.21)
 
-/// A live, original illustrated room. Purchased items are drawn at stable positions,
-/// so rooms are always immediately recognizable and furnishings never disappear on relaunch.
-struct EstateRoomScene: View {
-    let index: Int
-    let purchases: [Purchase]
-    var items: Set<String> { Set(purchases.map(\.item)) }
-    var bookCount: Int { purchases.filter { p in catalog.contains { $0.name == p.item && $0.book } }.count }
-    let palettes: [[UInt32]] = [
-        [0x354742,0x203430,0x8d6140],[0x474454,0x292638,0x775538],
-        [0x6a5758,0x38292d,0x7d5740],[0x716d52,0x514c32,0x98734e],
-        [0x63403a,0x361e20,0x775134],[0x456955,0x273e33,0x9a7857],
-        [0x405465,0x253641,0x855d43],[0x655849,0x3b3125,0x906742],
-        [0x48564b,0x25372f,0x7d5638],[0x6b5345,0x3e2d25,0x936747],
-        [0x5a5968,0x34313f,0x956844],[0x5c4d64,0x302439,0xa0774b]
-    ]
-    func color(_ hex: UInt32) -> Color {
-        Color(red: Double((hex >> 16) & 255)/255, green: Double((hex >> 8) & 255)/255, blue: Double(hex & 255)/255)
-    }
-    func rect(_ c: GraphicsContext,_ x: CGFloat,_ y: CGFloat,_ w: CGFloat,_ h: CGFloat,_ fill: UInt32,_ r: CGFloat = 0) {
-        let p = Path(roundedRect: CGRect(x:x,y:y,width:w,height:h),cornerRadius:r)
-        c.fill(p,with:.color(color(fill)))
-    }
-    func outline(_ c: GraphicsContext,_ x: CGFloat,_ y: CGFloat,_ w: CGFloat,_ h: CGFloat,_ stroke: UInt32,_ width: CGFloat = 1) {
-        c.stroke(Path(CGRect(x:x,y:y,width:w,height:h)),with:.color(color(stroke)),lineWidth:width)
-    }
-    func poly(_ c: GraphicsContext,_ points: [CGPoint],_ fill: UInt32) {
-        guard let first=points.first else{return}
-        var p=Path();p.move(to:first)
-        for pt in points.dropFirst(){p.addLine(to:pt)}
-        p.closeSubpath();c.fill(p,with:.color(color(fill)))
-    }
-    func line(_ c: GraphicsContext,_ x: CGFloat,_ y: CGFloat,_ x2: CGFloat,_ y2: CGFloat,_ stroke: UInt32,_ width: CGFloat = 1) {
-        var p=Path();p.move(to:CGPoint(x:x,y:y));p.addLine(to:CGPoint(x:x2,y:y2))
-        c.stroke(p,with:.color(color(stroke)),lineWidth:width)
-    }
-    func oval(_ c: GraphicsContext,_ x: CGFloat,_ y: CGFloat,_ w: CGFloat,_ h: CGFloat,_ fill: UInt32) {
-        c.fill(Path(ellipseIn:CGRect(x:x,y:y,width:w,height:h)),with:.color(color(fill)))
-    }
-    func shadow(_ c: GraphicsContext,_ x: CGFloat,_ y: CGFloat,_ w: CGFloat) {
-        c.fill(Path(ellipseIn:CGRect(x:x,y:y,width:w,height:14)),with:.color(.black.opacity(0.27)))
-    }
-    func books(_ c: GraphicsContext,_ x: CGFloat,_ y: CGFloat,_ count: Int) {
-        let shades:[UInt32]=[0x963f45,0x426b55,0x294e72,0x9a733b,0x735275,0x566e71,0x7b3d32,0x344b41]
-        for i in 0..<min(count,8) {
-            let bx=x+CGFloat(i)*12, h=CGFloat(25+(i%3)*4)
-            rect(c,bx,y-h,10,h,shades[i],1)
-            rect(c,bx+1,y-h+5,8,1,0xd8b56c)
-            rect(c,bx+1,y-6,8,1,0xd8b56c)
-        }
-    }
-    var body: some View {
-        Canvas { context,size in
-            var c=context
-            c.scaleBy(x:size.width/800,y:size.height/480)
-            let p=palettes[min(max(index,0),11)]
-            // Room shell: plaster, crown molding, paneled wainscoting, oak floor.
-            rect(c,0,0,800,480,0x171c1a)
-            poly(c,[CGPoint(x:0,y:0),CGPoint(x:68,y:38),CGPoint(x:68,y:310),CGPoint(x:0,y:350)],p[1])
-            rect(c,68,38,664,272,p[0])
-            poly(c,[CGPoint(x:732,y:38),CGPoint(x:800,y:0),CGPoint(x:800,y:350),CGPoint(x:732,y:310)],p[1])
-            poly(c,[CGPoint(x:0,y:350),CGPoint(x:68,y:310),CGPoint(x:732,y:310),CGPoint(x:800,y:350),CGPoint(x:800,y:480),CGPoint(x:0,y:480)],p[2])
-            for i in 0..<10 {
-                let y=CGFloat(320+i*17)
-                line(c,0,y,800,y,0x59402c,1)
-            }
-            for i in 0..<14 {
-                let x=CGFloat(i)*60-25
-                line(c,400+(x-400)*0.66,310,x,480,0x61442e,1)
-            }
-            rect(c,68,39,664,8,0xb69b70)
-            rect(c,68,48,664,4,0x4a3929)
-            rect(c,68,235,664,75,p[1])
-            rect(c,68,232,664,7,0xb49a69)
-            for i in 0..<8 {
-                let x=CGFloat(80+i*81)
-                outline(c,x,246,69,52,0x9c835b,1)
-                outline(c,x+4,250,61,44,0x544734,1)
-            }
-            rect(c,68,305,664,6,0xc0a276)
-            // Architectural mullioned window; a fixed feature, not a shop item.
-            rect(c,330,64,140,143,0x443321,4)
-            rect(c,339,73,122,125,0x788b94,2)
-            for i in 0..<3 {
-                rect(c,343+CGFloat(i)*40,77,36,117,i==1 ? 0x9baeb3:0x8098a1)
-            }
-            line(c,400,73,400,198,0x443321,4)
-            line(c,339,133,461,133,0x443321,4)
-            rect(c,322,204,156,8,0x9b7048,2)
-            // Furniture in rear layer.
-            if items.contains("Walnut bookcase") {
-                shadow(c,85,302,143); rect(c,88,77,135,229,0x4e3122,3)
-                rect(c,96,85,119,211,0x241a14)
-                for j in 0..<5 {rect(c,96,111+CGFloat(j)*42,119,6,0x8b5c37)}
-                rect(c,81,73,149,10,0xa07147,2);rect(c,81,300,149,9,0x80502e,2)
-                outline(c,88,83,135,216,0xb78b52,2)
-                if bookCount>0 { books(c,102,110,min(bookCount,8)) }
-            } else if bookCount>0 {
-                // Books remain visible even before buying a bookcase.
-                rect(c,105,267,112,9,0x8e603b,2)
-                rect(c,114,277,7,29,0x533622);rect(c,200,277,7,29,0x533622)
-                books(c,111,266,bookCount)
-            }
-            if items.contains("Writing cabinet") {
-                shadow(c,612,302,105)
-                rect(c,615,108,98,195,0x66422b,3);rect(c,612,103,104,9,0xa4774b,2)
-                outline(c,624,119,38,111,0xb08754,2);outline(c,666,119,38,111,0xb08754,2)
-                oval(c,650,172,5,5,0xd3ad64);oval(c,672,172,5,5,0xd3ad64)
-                for j in 0..<2 {outline(c,624,238+CGFloat(j)*26,80,21,0xae8351,1);oval(c,660,246+CGFloat(j)*26,8,3,0xe0ba77)}
-            }
-            if items.contains("Framed landscape") {
-                rect(c,246,96,62,74,0xb89c63,2);outline(c,246,96,62,74,0xf3d99c,1)
-                rect(c,252,102,50,62,0x728d9a)
-                poly(c,[CGPoint(x:252,y:151),CGPoint(x:269,y:122),CGPoint(x:282,y:138),CGPoint(x:302,y:118),CGPoint(x:302,y:164),CGPoint(x:252,y:164)],0x556c50)
-                poly(c,[CGPoint(x:252,y:155),CGPoint(x:280,y:143),CGPoint(x:302,y:154),CGPoint(x:302,y:164),CGPoint(x:252,y:164)],0xa9a16a)
-            }
-            if items.contains("Grand chandelier") {
-                line(c,400,0,400,53,0xd0ac65,3);oval(c,390,48,20,22,0xc19b50)
-                for i in 0..<5 {
-                    let x=CGFloat(350+i*25)
-                    line(c,400,65,x,81,0xc9a557,2)
-                    rect(c,x-3,66,6,14,0xe4ce9b,2)
-                    oval(c,x-4,58,8,10,0xffd889)
-                }
-            }
-            if items.contains("Grand piano") {
-                shadow(c,480,308,130)
-                rect(c,494,262,8,50,0x221e1c);rect(c,588,251,8,58,0x221e1c)
-                poly(c,[CGPoint(x:478,y:251),CGPoint(x:478,y:224),CGPoint(x:513,y:204),CGPoint(x:588,y:209),CGPoint(x:607,y:235),CGPoint(x:599,y:259),CGPoint(x:492,y:266)],0x242324)
-                line(c,483,224,597,224,0xa68a57,2)
-                rect(c,483,235,61,18,0xeae1cd,1)
-                for i in 0..<12 {line(c,488+CGFloat(i)*5,235,488+CGFloat(i)*5,252,0x5b5147,0.8)}
-                for i in 0..<7 {rect(c,490+CGFloat(i)*8,235,3,10,0x222222)}
-                rect(c,503,273,37,6,0x412d24,2);rect(c,508,279,5,25,0x412d24);rect(c,530,279,5,25,0x412d24)
-            }
-            // Front layer: separate stable positions for sofa, desk, chair and lamp.
-            if items.contains("Vintage sofa") {
-                shadow(c,272,362,220)
-                rect(c,287,303,186,45,0x5b3039,9)
-                rect(c,296,292,167,42,0x8b4a4d,8)
-                rect(c,277,319,206,29,0xa15b5a,6)
-                rect(c,273,311,23,47,0x6e363e,7);rect(c,463,311,23,47,0x6e363e,7)
-                line(c,339,327,339,346,0x69353c,1);line(c,411,327,411,346,0x69353c,1)
-                rect(c,286,350,12,12,0x462b1d);rect(c,460,350,12,12,0x462b1d)
-            }
-            if items.contains("Mahogany desk") {
-                shadow(c,74,443,200)
-                rect(c,92,366,174,17,0x4b3022,3)
-                rect(c,80,359,194,13,0xa57043,3)
-                outline(c,94,361,165,8,0xc49b65,1)
-                rect(c,93,383,45,50,0x6a412a,2)
-                rect(c,217,383,45,50,0x6a412a,2)
-                for i in 0..<3 {
-                    let y=387+CGFloat(i)*15
-                    outline(c,98,y,35,12,0xae8251,1);outline(c,222,y,35,12,0xae8251,1)
-                    oval(c,112,y+4,7,3,0xd6ae69);oval(c,236,y+4,7,3,0xd6ae69)
-                }
-                rect(c,95,432,8,10,0x442b1c);rect(c,250,432,8,10,0x442b1c)
-            }
-            if items.contains("Porcelain tea service") {
-                let tx:CGFloat=items.contains("Mahogany desk") ? 170:356
-                let ty:CGFloat=items.contains("Mahogany desk") ? 358:413
-                if !items.contains("Mahogany desk") {
-                    oval(c,329,413,102,16,0x976940);rect(c,376,426,8,28,0x654329);oval(c,355,451,50,9,0x654329)
-                }
-                oval(c,tx-18,ty-3,60,5,0xbfa76a)
-                oval(c,tx-12,ty-19,23,20,0xede2cf);oval(c,tx-6,ty-22,11,5,0xe2d6bd)
-                line(c,tx+7,ty-12,tx+18,ty-18,0xede2cf,4)
-                oval(c,tx+16,ty-8,16,8,0xece2cf)
-                rect(c,tx+20,ty-11,8,8,0xf4e9d2,2)
-            }
-            if items.contains("Velvet armchair") {
-                shadow(c,515,432,135)
-                rect(c,536,341,96,62,0x31594b,13)
-                rect(c,544,348,80,50,0x4a7b62,9)
-                rect(c,527,387,113,28,0x619176,9)
-                rect(c,519,375,24,45,0x294a3f,8);rect(c,625,375,24,45,0x294a3f,8)
-                rect(c,532,418,9,12,0x5c3825);rect(c,626,418,9,12,0x5c3825)
-            }
-            if items.contains("Reading lamp") {
-                shadow(c,676,410,40)
-                oval(c,670,404,50,10,0x9d773e)
-                rect(c,693,308,4,103,0xd6b36b,1)
-                poly(c,[CGPoint(x:679,y:278),CGPoint(x:711,y:278),CGPoint(x:725,y:307),CGPoint(x:665,y:307)],0xdbbd83)
-                line(c,665,307,725,307,0xf5dfad,3)
-            }
-        }
-        .aspectRatio(5.0/3.0,contentMode:.fit)
-        .clipShape(RoundedRectangle(cornerRadius:13))
-        .overlay(RoundedRectangle(cornerRadius:13).stroke(gold.opacity(0.6),lineWidth:1))
-        .accessibilityLabel("\(rooms[index]) interior, \(purchases.count) purchased furnishings and books")
-    }
-}
-
-
-/// Interactive architectural dollhouse: a real SceneKit scene with lit, textured geometry.
-/// Cutaway walls follow the orbit camera so furniture is visible from every angle.
 struct EstateRoom3D: UIViewRepresentable {
-    let index: Int
-    let purchases: [Purchase]
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeUIView(context: Context) -> SCNView {
-        let view = SCNView()
-        view.backgroundColor = UIColor(red:0.075,green:0.10,blue:0.095,alpha:1)
+    let index:Int
+    let purchases:[Purchase]
+    let unlocked:Int
+    let author:AuthorProfile
+    let firstPerson:Bool
+    let movement:CGSize
+    var onDoor:(Int)->Void
+    func makeCoordinator()->Coordinator { Coordinator() }
+    func makeUIView(context:Context)->SCNView {
+        let view=SCNView()
         view.antialiasingMode = .multisampling4X
-        view.preferredFramesPerSecond = 30
-        view.autoenablesDefaultLighting = false
-        view.allowsCameraControl = false
-        let pan = UIPanGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.pan(_:)))
-        let pinch = UIPinchGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.pinch(_:)))
-        let reset = UITapGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.reset(_:)))
-        reset.numberOfTapsRequired = 2
-        view.addGestureRecognizer(pan); view.addGestureRecognizer(pinch); view.addGestureRecognizer(reset)
-        context.coordinator.view = view
-        context.coordinator.update(index:index,purchases:purchases)
+        view.preferredFramesPerSecond=30
+        view.allowsCameraControl=false
+        view.isPlaying=true
+        let c=context.coordinator
+        c.view=view
+        view.addGestureRecognizer(UIPanGestureRecognizer(target:c,action:#selector(Coordinator.pan(_:))))
+        c.configure(self)
+        c.timer=Timer.scheduledTimer(withTimeInterval:1.0/30.0,repeats:true){ [weak c] _ in
+            Task { @MainActor in c?.tick() }
+        }
         return view
     }
-    func updateUIView(_ view: SCNView, context: Context) {
-        context.coordinator.update(index:index,purchases:purchases)
-    }
+    func updateUIView(_ view:SCNView,context:Context){context.coordinator.configure(self)}
+    static func dismantleUIView(_ uiView:SCNView,coordinator:Coordinator){coordinator.timer?.invalidate();coordinator.timer=nil}
 
     @MainActor final class Coordinator: NSObject {
         weak var view: SCNView?
         var scene = SCNScene()
         var camera = SCNNode()
         var walls: [SCNNode] = []
-        var azimuth: Float = 0.65
-        var elevation: Float = 0.64
-        var zoom: Double = 9.6
+        var timer:Timer?
+        var player=SCNNode()
+        var leftLeg=SCNNode(),rightLeg=SCNNode(),leftArm=SCNNode(),rightArm=SCNNode()
+        var yaw:Float=0
+        var pitch:Float=0
+        var stride:Float=0
+        var position=SCNVector3(0,0,1.8)
+        var movement=CGSize.zero
+        var firstPerson=false
+        var unlocked=1
+        var author=AuthorProfile()
+        var onDoor:((Int)->Void)?
+        var transitioning=false
+        var obstacles:[CGRect]=[]
+        func photo(_ name:String)->UIImage? {
+            guard let url=Bundle.main.url(forResource:name,withExtension:"jpg",subdirectory:"EstateAssets") else{return nil}
+            return UIImage(contentsOfFile:url.path)
+        }
+        func normalMap(_ name:String)->UIImage? {
+            for ext in ["jpg","jpeg","png"] {
+                if let url=Bundle.main.url(forResource:name+"_normal",withExtension:ext,subdirectory:"EstateAssets"),let image=UIImage(contentsOfFile:url.path){return image}
+            };return nil
+        }
+        func realModel(_ name:String, _ parent:SCNNode, width:Float, height:Float, depth:Float)->Bool {
+            guard let url=Bundle.main.url(forResource:name,withExtension:"usdz",subdirectory:"EstateAssets"),
+                  let model=try? SCNScene(url:url,options:nil) else{return false}
+            let container=SCNNode()
+            for node in model.rootNode.childNodes {container.addChildNode(node.clone())}
+            let (lo,hi)=container.boundingBox
+            let size=SCNVector3(hi.x-lo.x,hi.y-lo.y,hi.z-lo.z)
+            guard size.x>0,size.y>0,size.z>0 else{return false}
+            let scale=min(width/size.x,min(height/size.y,depth/size.z))
+            container.scale=SCNVector3(scale,scale,scale)
+            container.position=SCNVector3(-(lo.x+hi.x)*scale/2,-lo.y*scale,-(lo.z+hi.z)*scale/2)
+            parent.addChildNode(container)
+            return true
+        }
+        func furnish(_ name:String,_ p:SCNNode,_ w:Float,_ h:Float,_ d:Float, fallback:()->Void){
+            if !realModel(name,p,width:w,height:h,depth:d){fallback()}
+        }
         var currentIndex = -1
         var signature = ""
         var root: SCNNode { scene.rootNode }
@@ -430,6 +310,7 @@ struct EstateRoom3D: UIViewRepresentable {
         }
         func wood(_ light: Bool = false) -> SCNMaterial {
             let m=mat(light ? 0x936845:0x503426,rough:0.57)
+            if let image=photo(light ? "wood_floor":"walnut") {m.diffuse.contents=image;m.diffuse.wrapS = .repeat;m.diffuse.wrapT = .repeat;return m}
             let format=UIGraphicsImageRendererFormat();format.scale=1
             let renderer=UIGraphicsImageRenderer(size:CGSize(width:256,height:256),format:format)
             var seed:UInt64 = 19
@@ -523,6 +404,8 @@ struct EstateRoom3D: UIViewRepresentable {
             for i in 0..<(n*2) {sphere(0.018,-width/2+0.24+CGFloat(i)*(width-0.48)/CGFloat(max(1,n*2-1)),0.81,-0.255,trim,to:p)}
         }
         func tea(_ p:SCNNode,_ height:CGFloat,_ brass:SCNMaterial) {
+            let modelGroup=group(0,height,0,to:p)
+            if realModel("tea",modelGroup,width:0.62,height:0.28,depth:0.46){return}
             let porcelain=mat(0xe8dfce,rough:0.22)
             cyl(0.24,0.025,0,height,0,brass,to:p)
             sphere(0.11,-0.07,height+0.115,0,porcelain,to:p)
@@ -556,36 +439,48 @@ struct EstateRoom3D: UIViewRepresentable {
             return p
         }
         func createRoom(_ idx:Int,purchases:[Purchase]) {
-            scene=SCNScene();walls=[]
+            scene=SCNScene();walls=[];obstacles=[]
             scene.background.contents=ui(0x171e1b)
             let owned=Set(purchases.map(\.item))
             let count=purchases.filter{ p in catalog.contains{$0.name==p.item && $0.book}}.count
             let walnut=wood(), oak=wood(true), brass=mat(goldColor,rough:0.34,metal:0.66), trim=mat(0xa3845d,rough:0.55)
             box(10.25,0.22,7.25,0,-0.13,0,walnut,edge:0.025)
-            // Staggered individual hardwood floorboards with narrow joints.
-            for j in 0..<19 {
-                let z = -3.4+CGFloat(j)*0.375
-                let shift:CGFloat=j%2==0 ? 0:0.40
-                for i in 0..<7 {
-                    let x = -4.5+CGFloat(i)*1.4+shift
-                    let left=max(-4.98,x-0.69), right=min(4.98,x+0.69)
-                    if right>left {box(right-left,0.035,0.369,(left+right)/2,0.012,z,oak,edge:0.002)}
+            let floor=SCNMaterial();floor.lightingModel = .physicallyBased
+            if let image=photo("wood_floor"){floor.diffuse.contents=image}else{floor.diffuse.contents=ui(0x79573e)}
+            floor.diffuse.wrapS = .repeat;floor.diffuse.wrapT = .repeat
+            floor.diffuse.contentsTransform=SCNMatrix4MakeScale(3,3,1)
+            if let normal=normalMap("wood_floor"){floor.normal.contents=normal;floor.normal.wrapS = .repeat;floor.normal.wrapT = .repeat;floor.normal.contentsTransform=SCNMatrix4MakeScale(3,3,1)}
+            floor.roughness.contents=0.68
+            box(10.0,0.035,7.0,0,0,0,floor,edge:0)
+            let wallMat=mat(wallColors[max(0,min(idx,11))],rough:0.83)
+            if let normal=normalMap("plaster"){wallMat.normal.contents=normal;wallMat.normal.intensity=0.4;wallMat.normal.wrapS = .repeat;wallMat.normal.wrapT = .repeat}
+            for sign in [-1,1] {
+                let z=CGFloat(sign)*3.53
+                let angle:Float=sign<0 ? 0:Float.pi
+                for x in [-3.06,3.06] {walls.append(buildWall(CGFloat(x),z,angle,4.02,wallMat,walnut,trim))}
+                box(2.13,0.96,0.13,0,3.05,z,wallMat)
+                for x in [-1.06,1.06] {box(0.16,2.58,0.30,CGFloat(x),1.29,z,walnut)}
+                box(2.28,0.17,0.30,0,2.60,z,walnut)
+                let destination=idx+(sign<0 ? 1:-1)
+                if destination<0 || destination>=unlocked {
+                    box(1.93,2.45,0.14,0,1.22,z,walnut)
+                    sphere(0.05,0.73,1.05,z+CGFloat(-sign)*0.10,brass)
+                } else {
+                    box(2.0,0.10,1.2,0,-0.05,z+CGFloat(sign)*0.45,oak)
+                    for x in [-1.05,1.05] {box(0.12,2.45,1.1,CGFloat(x),1.22,z+CGFloat(sign)*0.5,wallMat)}
                 }
             }
-            let wallMat=mat(wallColors[max(0,min(idx,11))],rough:0.83)
-            // Front wall's rotation points its architectural trim toward the room.
-            walls.append(buildWall(0,-3.53,0,10.15,wallMat,walnut,trim,true))
-            walls.append(buildWall(0,3.53,Float.pi,10.15,wallMat,walnut,trim))
-            walls.append(buildWall(-5.06,0,Float.pi/2,7.12,wallMat,walnut,trim))
-            walls.append(buildWall(5.06,0,-Float.pi/2,7.12,wallMat,walnut,trim))
-            if owned.contains("Walnut bookcase"){bookcase(group(-3.72,0,-2.82),count,walnut,brass)}
+            walls.append(buildWall(-5.06,0,Float.pi/2,7.12,wallMat,walnut,trim,true))
+            walls.append(buildWall(5.06,0,-Float.pi/2,7.12,wallMat,walnut,trim,true))
+            box(10.25,0.12,7.25,0,3.57,0,mat(0xe2d9c7),edge:0)
+            if owned.contains("Walnut bookcase"){let p=group(-3.72,0,-2.82);furnish("bookcase",p,1.9,2.8,0.8){bookcase(p,0,walnut,brass)};if count>0 {drawBooks(count,p,0.7,-0.66,0.15)};obstacles.append(CGRect(x:-4.7,y:-3.3,width:1.95,height:0.9))}
             else if count>0 {
                 let p=group(-3.72,0,-2.78)
                 legs(1.45,0.42,0.68,walnut,p);box(1.66,0.075,0.60,0,0.72,0,walnut,to:p);drawBooks(count,p,0.77,-0.66,0.08)
             }
-            if owned.contains("Mahogany desk"){desk(group(-3.0,0,1.76,angle:0.16),walnut,brass)}
-            if owned.contains("Vintage sofa"){seating(group(0,0,-0.55),2.6,0x78444c,walnut)}
-            if owned.contains("Velvet armchair"){seating(group(2.73,0,2.07,angle:-0.50),1.10,0x385b50,walnut)}
+            if owned.contains("Mahogany desk"){let p=group(-3.0,0,1.76,angle:0.16);furnish("desk",p,2.1,1.0,1.2){desk(p,walnut,brass)};obstacles.append(CGRect(x:-4.1,y:1.1,width:2.2,height:1.4))}
+            if owned.contains("Vintage sofa"){let p=group(-3.0,0,-0.5,angle:Float.pi/2);furnish("sofa",p,2.6,1.4,1.1){seating(p,2.6,0x78444c,walnut)};obstacles.append(CGRect(x:-3.6,y:-1.85,width:1.2,height:2.7))}
+            if owned.contains("Velvet armchair"){let p=group(2.73,0,2.07,angle:-0.50);furnish("chair",p,1.15,1.3,1.15){seating(p,1.10,0x385b50,walnut)};obstacles.append(CGRect(x:2.1,y:1.4,width:1.3,height:1.3))}
             if owned.contains("Reading lamp"){
                 let p=group(4.06,0,2.30)
                 cyl(0.24,0.06,0,0.08,0,brass,to:p);cyl(0.026,1.48,0,0.81,0,brass,to:p)
@@ -594,6 +489,7 @@ struct EstateRoom3D: UIViewRepresentable {
             }
             if owned.contains("Writing cabinet") {
                 let p=group(3.88,0,-2.82)
+                if !realModel("cabinet",p,width:1.38,height:2.4,depth:0.84) {
                 box(1.22,2.20,0.69,0,1.11,0,walnut,to:p)
                 box(1.38,0.13,0.78,0,2.25,0,walnut,edge:0.025,to:p)
                 for x in [CGFloat(-0.29),CGFloat(0.29)] {
@@ -602,9 +498,13 @@ struct EstateRoom3D: UIViewRepresentable {
                     sphere(0.035,x>0 ? x-0.18:x+0.18,1.4,0.46,brass,to:p)
                 }
                 for i in 0..<2 {let y=0.25+CGFloat(i)*0.22;box(1.12,0.19,0.06,0,y,0.39,walnut,to:p);box(0.18,0.026,0.05,0,y,0.44,brass,to:p)}
+                }
+                obstacles.append(CGRect(x:3.12,y:-3.3,width:1.5,height:1.0))
             }
+                // End cabinet fallback.
             if owned.contains("Grand piano") {
                 let p=group(2.12,0,-1.83,angle:0.45)
+                obstacles.append(CGRect(x:1.2,y:-3.05,width:1.95,height:2.35))
                 let black=mat(0x262323,rough:0.29),ivory=mat(0xe5dfd0,rough:0.35)
                 for (x,z) in [(CGFloat(-0.66),CGFloat(0.55)),(0.66,0.55),(0.32,-1.00)]{cyl(0.055,0.78,x,0.39,z,black,to:p)}
                 box(1.53,0.27,1.10,0,0.94,0.12,black,edge:0.10,to:p)
@@ -633,7 +533,7 @@ struct EstateRoom3D: UIViewRepresentable {
                 let painting=mat(0xffffff,rough:0.95);painting.diffuse.contents=art
                 box(0.81,0.60,0.025,0,0,0.045,painting,to:p)
                 // Attach the artwork to the back wall so it hides along with it.
-                p.removeFromParentNode();p.position=v(-2.02,2.05,0.16);walls[0].addChildNode(p)
+                // Artwork stays attached to the fixed wall position.
             }
             if owned.contains("Grand chandelier") {
                 let p=group(0,0,0)
@@ -650,53 +550,155 @@ struct EstateRoom3D: UIViewRepresentable {
             let ambient=SCNNode();let a=SCNLight();a.type = .ambient;a.color=ui(0xc4c5bd);a.intensity=360;ambient.light=a;root.addChildNode(ambient)
             let key=SCNNode();let k=SCNLight();k.type = .directional;k.color=ui(0xffe0b4);k.intensity=1040;k.castsShadow=true;k.shadowMapSize=CGSize(width:1024,height:1024);k.shadowRadius=4;k.shadowColor=UIColor.black.withAlphaComponent(0.55);key.light=k;key.eulerAngles=v(-0.95,-0.7,0);root.addChildNode(key)
             let fill=SCNNode();let f=SCNLight();f.type = .directional;f.color=ui(0xbdcedc);f.intensity=350;fill.light=f;fill.eulerAngles=v(-0.5,2.1,0);root.addChildNode(fill)
-            camera=SCNNode();camera.camera=SCNCamera();camera.camera?.usesOrthographicProjection=true
+            camera=SCNNode();camera.camera=SCNCamera();camera.camera?.usesOrthographicProjection=false;camera.camera?.fieldOfView=66
             camera.camera?.zNear=0.1;camera.camera?.zFar=100
-            root.addChildNode(camera);view?.scene=scene;view?.pointOfView=camera;orbit()
+            root.addChildNode(camera);buildAuthor();view?.scene=scene;view?.pointOfView=camera;updateCamera()
         }
-        func update(index:Int,purchases:[Purchase]) {
-            let s=purchases.map(\.item).sorted().joined(separator:"|")
-            guard currentIndex != index || signature != s else{return}
-            if currentIndex != index {azimuth=0.65;elevation=0.64;zoom=9.6}
-            currentIndex=index;signature=s;createRoom(index,purchases:purchases)
+        func buildAuthor(){
+            player.removeFromParentNode()
+            player=group(0,0,0)
+            let skin=mat([0xf0c5aa,0xc99a77,0x936346,0x573c30][max(0,min(3,author.skin))],rough:0.8)
+            let hair=mat([0x30231d,0x76523b,0xb59658,0x231f1e][max(0,min(3,author.hair))])
+            let outfit=mat([0x263a36,0x483b44,0x635341,0x28334b][max(0,min(3,author.outfit))])
+            let trousers=mat(0x282a2c), shoes=mat(0x342720), shirt=mat(0xe5d9c4)
+            func oval(_ r:CGFloat,_ x:CGFloat,_ y:CGFloat,_ z:CGFloat,_ sx:Float,_ sy:Float,_ sz:Float,_ m:SCNMaterial,_ parent:SCNNode){
+                let n=sphere(r,x,y,z,m,to:parent);n.scale=SCNVector3(sx,sy,sz)
+            }
+            oval(0.26,0,1.28,0,0.88,1.26,0.52,outfit,player)
+            box(0.32,0.20,0.20,0,0.98,0,trousers,edge:0.06,to:player)
+            cyl(0.055,0.13,0,1.59,0,skin,to:player)
+            oval(0.125,0,1.72,0,0.86,1.18,0.86,skin,player)
+            oval(0.13,0,1.79,-0.018,0.91,author.style==1 ? 0.76:0.54,0.90,hair,player)
+            for x in [-0.048,0.048] {oval(0.012,CGFloat(x),1.739,0.099,1,0.55,0.5,mat(0x292520),player)}
+            oval(0.025,0,1.711,0.107,0.58,0.85,1,skin,player)
+            box(0.09,0.019,0.006,0,1.676,0.097,mat(0x8a534b),edge:0.005,to:player)
+            if author.style==0 {box(0.12,0.24,0.025,0,1.43,0.136,shirt,edge:0.015,to:player)}
+            leftLeg=group(-0.093,0.96,0,to:player);rightLeg=group(0.093,0.96,0,to:player)
+            for leg in [leftLeg,rightLeg] {
+                oval(0.09,0,-0.22,0,0.92,2.8,0.95,trousers,leg)
+                oval(0.074,0,-0.66,0,0.8,2.4,0.85,trousers,leg)
+                box(0.14,0.11,0.25,0,-0.88,0.05,shoes,edge:0.04,to:leg)
+            }
+            leftArm=group(-0.252,1.49,0,to:player);rightArm=group(0.252,1.49,0,to:player)
+            for arm in [leftArm,rightArm] {
+                oval(0.075,0,-0.15,0,0.86,2.7,0.85,outfit,arm)
+                oval(0.062,0,-0.42,0,0.8,1.85,0.8,outfit,arm)
+                oval(0.05,0,-0.55,0,0.75,1.2,0.6,skin,arm)
+            }
+            player.position=position;player.eulerAngles.y=yaw
         }
-        func orbit() {
-            let distance:Float=17
-            let x=distance*cos(elevation)*sin(azimuth)
-            let z=distance*cos(elevation)*cos(azimuth)
-            camera.position=SCNVector3(x,1.1+distance*sin(elevation),z)
-            camera.look(at:SCNVector3(0,1.1,0))
-            camera.camera?.orthographicScale=zoom
-            guard walls.count==4 else{return}
-            walls[0].isHidden=z<0;walls[1].isHidden=z>=0
-            walls[2].isHidden=x<0;walls[3].isHidden=x>=0
+        func configure(_ new:EstateRoom3D){
+            let previous=currentIndex
+            movement=new.movement;firstPerson=new.firstPerson;unlocked=new.unlocked;onDoor=new.onDoor
+            let s=new.purchases.map(\.item).sorted().joined(separator:"|")+"|"+String(new.unlocked)
+            let appearanceChanged=author != new.author;author=new.author
+            if currentIndex != new.index || signature != s {
+                if previous != new.index {
+                    position=SCNVector3(0,0,previous<0 ? 1.6 : (new.index>previous ? 2.65 : -2.65))
+                    yaw=new.index>previous ? Float.pi:0
+                }
+                currentIndex=new.index;signature=s;transitioning=false
+                createRoom(new.index,purchases:new.purchases)
+            } else if appearanceChanged {buildAuthor()}
+            updateCamera()
         }
-        @objc func pan(_ g:UIPanGestureRecognizer) {
+        func blocked(_ x:Float,_ z:Float)->Bool {
+            obstacles.contains { $0.insetBy(dx:-0.20,dy:-0.20).contains(CGPoint(x:CGFloat(x),y:CGFloat(z))) }
+        }
+        func tick(){
+            guard !transitioning else{return}
+            let a=Float(movement.width),b=Float(-movement.height)
+            let active=abs(a)+abs(b)>0.05
+            let speed:Float=0.059
+            let dx=(sin(yaw)*b+cos(yaw)*a)*speed,dz=(cos(yaw)*b-sin(yaw)*a)*speed
+            let x=max(-4.7,min(4.7,position.x+dx))
+            let z=position.z+dz
+            if !blocked(x,position.z){position.x=x}
+            if !blocked(position.x,z){position.z=z}
+            if abs(position.z)>3.0 {
+                let destination=currentIndex+(position.z<0 ? 1:-1)
+                if abs(position.x)<0.76 && destination>=0 && destination<unlocked {
+                    if abs(position.z)>3.48 {transitioning=true;onDoor?(destination);return}
+                } else {position.z=max(-3.0,min(3.0,position.z))}
+            }
+            if active {stride+=0.22;let step=sin(stride)*0.43;leftLeg.eulerAngles.x=step;rightLeg.eulerAngles.x = -step;leftArm.eulerAngles.x = -step*0.65;rightArm.eulerAngles.x=step*0.65}
+            else {leftLeg.eulerAngles.x=0;rightLeg.eulerAngles.x=0;leftArm.eulerAngles.x=0;rightArm.eulerAngles.x=0}
+            updateCamera()
+        }
+        func updateCamera(){
+            player.position=position;player.eulerAngles.y=yaw;player.isHidden=firstPerson
+            let fx=sin(yaw),fz=cos(yaw)
+            if firstPerson {
+                camera.position=SCNVector3(position.x,1.68,position.z)
+                camera.look(at:SCNVector3(position.x+fx*6,1.68+pitch*5,position.z+fz*6))
+            } else {
+                camera.position=SCNVector3(max(-4.85,min(4.85,position.x-fx*2.65)),2.15,max(-3.35,min(3.35,position.z-fz*2.65)))
+                camera.look(at:SCNVector3(position.x+fx*1.2,1.34+pitch*2,position.z+fz*1.2))
+            }
+        }
+        @objc func pan(_ g:UIPanGestureRecognizer){
             let d=g.translation(in:g.view)
-            azimuth-=Float(d.x)*0.009
-            elevation=max(0.23,min(1.30,elevation+Float(d.y)*0.007))
-            g.setTranslation(.zero,in:g.view);orbit()
+            yaw-=Float(d.x)*0.008;pitch=max(-0.65,min(0.65,pitch-Float(d.y)*0.004))
+            g.setTranslation(.zero,in:g.view);updateCamera()
         }
-        @objc func pinch(_ g:UIPinchGestureRecognizer) {
-            zoom=min(13,max(4.2,zoom/Double(g.scale)));g.scale=1;orbit()
-        }
-        @objc func reset(_ g:UITapGestureRecognizer) {azimuth=0.65;elevation=0.64;zoom=9.6;orbit()}
     }
 }
 
+struct EstateExplorer:View {
+    @ObservedObject var estate:Estate
+    @Binding var room:Int
+    @Environment(\.dismiss) var dismiss
+    @State private var first=false
+    @State private var movement=CGSize.zero
+    var body:some View {
+        ZStack {
+            EstateRoom3D(index:room,purchases:estate.ledger.purchases.filter{$0.room==room},unlocked:estate.unlocked,author:estate.ledger.author ?? AuthorProfile(),firstPerson:first,movement:movement,onDoor:{room=$0})
+                .ignoresSafeArea()
+            VStack {
+                HStack {
+                    Button {dismiss()} label:{Label("Exit",systemImage:"xmark")}.buttonStyle(.borderedProminent).tint(.black.opacity(0.75))
+                    Spacer()
+                    VStack {Text(rooms[room]).font(.title2.weight(.semibold));Text("Room \(room+1) of \(estate.unlocked) open").font(.caption)}.padding(10).background(.black.opacity(0.6),in:RoundedRectangle(cornerRadius:10))
+                    Spacer()
+                    Button {first.toggle()} label:{Label(first ? "First person":"Third person",systemImage:"person.crop.circle")}.buttonStyle(.borderedProminent).tint(.black.opacity(0.75))
+                }
+                Spacer()
+                HStack(alignment:.bottom) {
+                    ZStack {
+                        Circle().fill(.black.opacity(0.50)).overlay(Circle().stroke(gold.opacity(0.8),lineWidth:1))
+                        Circle().fill(gold.opacity(0.8)).frame(width:42,height:42).offset(x:movement.width*42,y:movement.height*42)
+                    }.frame(width:140,height:140).gesture(DragGesture(minimumDistance:0).onChanged {v in
+                        let x=v.location.x-70,y=v.location.y-70
+                        let magnitude=max(42,hypot(x,y))
+                        movement=CGSize(width:x/magnitude,height:y/magnitude)
+                    }.onEnded{_ in movement = .zero})
+                    Spacer()
+                    VStack(alignment:.trailing,spacing:4){
+                        Text("Drag the view to turn").font(.caption)
+                        Text("Walk through open doorways").font(.caption)
+                        if room+1<estate.unlocked {Text("Ahead: \(rooms[room+1])").font(.caption2)}
+                        if room>0 {Text("Behind: \(rooms[room-1])").font(.caption2)}
+                        if room+1==estate.unlocked && room<11 {Text("Next room opens \(Calendar.current.monthSymbols[room+1])").font(.caption2).foregroundStyle(gold)}
+                    }.padding(12).background(.black.opacity(0.65),in:RoundedRectangle(cornerRadius:10))
+                }
+            }.padding(22)
+        }.foregroundStyle(.white).preferredColorScheme(.dark)
+    }
+}
 struct EstateView: View {
     @StateObject var estate=Estate()
     @Environment(\.scenePhase) var phase
     @State var tab="Quests"
     @State var selectedRoom=0
     @State var cameraQuest:Quest?
-    @State var addQuest=false
+    @State var editingQuests=false
+    @State var exploring=false
     @State var title=""
     @State var group="Morning"
     @State var points=10
     @State var proof=false
     @State var showingError=false
-    let tabs=["Quests","Mansion","Map","Catalogue","Journal","Routines"]
+    let tabs=["Quests","Explore","Catalogue","Wardrobe","Journal"]
     var body: some View {
         HStack(spacing:0) {
             VStack(alignment:.leading,spacing:21) {
@@ -714,14 +716,13 @@ struct EstateView: View {
             }.padding(24).frame(width:235).background(panel)
             ScrollView {
                 VStack(alignment:.leading,spacing:22) {
-                    HStack {Text(tab).font(.system(size:40,weight:.medium,design:.serif));Spacer();Text(estate.today).foregroundStyle(gold)}
+                    HStack {Text(tab).font(.system(size:40,weight:.medium,design:.serif));Spacer();if tab=="Quests" {Button("Edit"){editingQuests=true}.buttonStyle(.bordered).tint(gold)};Text(estate.today).foregroundStyle(gold)}
                     if estate.sale {Label("Surprise auction · 50% off today",systemImage:"sparkles").font(.headline).foregroundStyle(gold).padding().frame(maxWidth:.infinity,alignment:.leading).background(panel,in:RoundedRectangle(cornerRadius:12))}
                     switch tab {
-                    case "Mansion": mansion
-                    case "Map": mansionMap
+                    case "Explore": mansion
+                    case "Wardrobe": wardrobe
                     case "Catalogue": shop
                     case "Journal": journal
-                    case "Routines": routines
                     default: quests
                     }
                 }.padding(30).frame(maxWidth:950)
@@ -732,9 +733,10 @@ struct EstateView: View {
         .fullScreenCover(item:$cameraQuest){q in Camera{img in cameraQuest=nil;if let img=img{estate.complete(q,image:img)}}.ignoresSafeArea()}
         .alert("Notice",isPresented:$showingError){Button("OK",role:.cancel){}} message:{Text(estate.message)}
         .onChange(of:estate.message){_,m in if !m.isEmpty{showingError=true}}
-        .sheet(isPresented:$addQuest){newQuest}
+        .sheet(isPresented:$editingQuests){QuestEditor(estate:estate)}
+        .fullScreenCover(isPresented:$exploring){EstateExplorer(estate:estate,room:$selectedRoom)}
     }
-    func icon(_ t:String)->String {["Quests":"checkmark.seal","Mansion":"building.columns","Map":"map","Catalogue":"bag","Journal":"book.closed","Routines":"list.bullet.rectangle"][t] ?? "circle"}
+    func icon(_ t:String)->String {["Quests":"checkmark.seal","Explore":"building.columns","Wardrobe":"tshirt","Catalogue":"bag","Journal":"book.closed","Routines":"list.bullet.rectangle"][t] ?? "circle"}
     func card<Content:View>(@ViewBuilder _ content:()->Content)->some View {content().padding(18).frame(maxWidth:.infinity,alignment:.leading).background(panel,in:RoundedRectangle(cornerRadius:14))}
     var quests:some View {
         VStack(alignment:.leading,spacing:16){
@@ -744,13 +746,13 @@ struct EstateView: View {
                 ProgressView(value:Double(d.entries.count),total:Double(max(1,d.planned.count))).tint(gold)
                 Toggle("Planned rest / illness day (no penalties)",isOn:Binding(get:{estate.day.rest},set:{_ in estate.restToggle()})).tint(gold)
             }
-            ForEach(["Morning","Daytime","Evening"],id:\.self){g in
-                Text(g).font(.title2.bold()).foregroundStyle(gold)
+            ForEach(estate.routines.map(\.id)+["Daytime"]+Array(Set(estate.day.planned.map(\.group)).subtracting(Set(estate.routines.map(\.id)+["Daytime"]))).sorted(),id:\.self){g in
+                Text(estate.routines.first{$0.id==g}?.title ?? "Standalone habits").font(.title2.bold()).foregroundStyle(gold)
                 ForEach(estate.day.planned.filter{$0.group==g}){q in
                     let done=estate.day.entries.contains{$0.quest==q.id}
                     card{HStack {
                         Image(systemName:done ? "checkmark.circle.fill":q.photo ? "camera.fill":"circle").font(.title2).foregroundStyle(done ? .green:gold)
-                        VStack(alignment:.leading){Text(q.title).font(.headline);Text(q.photo ? "Camera proof required":"Self-confirmation").font(.caption).foregroundStyle(.secondary)}
+                        VStack(alignment:.leading){Text(q.title).font(.headline);Text(q.photo ? "Camera proof required · date recorded":"Self-confirmation").font(.caption).foregroundStyle(.secondary)}
                         Spacer();Text("+\(q.points)").foregroundStyle(gold)
                         Button(done ? "Done":q.photo ? "Capture":"Complete"){
                             if q.photo {if UIImagePickerController.isSourceTypeAvailable(.camera){cameraQuest=q}else{estate.message="Camera unavailable on this device."}}
@@ -763,102 +765,41 @@ struct EstateView: View {
         }
     }
     var mansion:some View {
-        VStack(alignment:.leading,spacing:16){
-            HStack {
-                Button {tab="Map"} label:{Label("Mansion map",systemImage:"map")}.buttonStyle(.bordered).tint(gold)
-                Spacer()
-                Button {selectedRoom=max(0,selectedRoom-1)} label:{Image(systemName:"chevron.left")}.disabled(selectedRoom==0)
-                Text("\(selectedRoom+1) / 12").font(.subheadline).foregroundStyle(.secondary)
-                Button {selectedRoom=min(11,selectedRoom+1)} label:{Image(systemName:"chevron.right")}.disabled(selectedRoom==11)
+        VStack(alignment:.leading,spacing:18){
+            card {
+                Text(rooms[min(selectedRoom,estate.unlocked-1)]).font(.system(size:30,weight:.semibold,design:.serif))
+                Text("\(estate.unlocked) of 12 rooms open").foregroundStyle(gold)
+                ProgressView(value:Double(estate.unlocked),total:12).tint(gold)
+                Button {selectedRoom=min(selectedRoom,estate.unlocked-1);exploring=true} label:{Label("Enter the estate",systemImage:"door.left.hand.open").frame(maxWidth:.infinity)}.buttonStyle(.borderedProminent).tint(gold).foregroundStyle(ink)
             }
-            HStack(alignment:.firstTextBaseline){
-                Text(rooms[selectedRoom]).font(.system(size:30,weight:.semibold,design:.serif))
-                Spacer()
-                if selectedRoom>=estate.unlocked {Label("Locked",systemImage:"lock.fill").foregroundStyle(gold)}
-            }
-            let owned=estate.ledger.purchases.filter{$0.room==selectedRoom}
-            EstateRoom3D(index:selectedRoom,purchases:owned)
-                .aspectRatio(1.48,contentMode:.fit)
-                .clipShape(RoundedRectangle(cornerRadius:15))
-                .overlay(RoundedRectangle(cornerRadius:15).stroke(gold.opacity(0.55),lineWidth:1))
-                .accessibilityLabel("Interactive three-dimensional room")
-            Label("Drag to swivel · pinch to zoom · double-tap to reset",systemImage:"rotate.3d")
-                .font(.caption).foregroundStyle(.secondary)
-            if selectedRoom>=estate.unlocked {
-                card{Label("Unlocks in \(Calendar.current.monthSymbols[selectedRoom]) 2027",systemImage:"lock.fill").foregroundStyle(gold)}
-            } else {
-                HStack {
-                    Text("\(owned.count) collected items").foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Furnish this room"){tab="Catalogue"}.buttonStyle(.borderedProminent).tint(gold).foregroundStyle(ink)
-                }
-                if owned.isEmpty {
-                    card{Text("Your room is ready to furnish. Earn Quills by completing quests, then visit the Catalogue.").foregroundStyle(.secondary)}
-                } else {
-                    Text("Room collection").font(.title2.bold())
-                    LazyVGrid(columns:[GridItem(.adaptive(minimum:120))],spacing:10){
-                        ForEach(owned){p in card{
-                            VStack(alignment:.leading,spacing:8){
-                                Image(systemName:catalog.first{$0.name==p.item}?.icon ?? "book").font(.title).foregroundStyle(gold)
-                                Text(p.item).font(.subheadline)
-                            }
-                        }}
-                    }
-                }
-            }
+            Text("Walk through your rooms in first or third person. Furniture you purchase appears in the estate.").foregroundStyle(.secondary)
+            if Bundle.main.url(forResource:"sofa",withExtension:"usdz",subdirectory:"EstateAssets")==nil {Text("Furniture assets are missing. Rebuild with fetch_assets.py.").foregroundStyle(.orange)}
+            Button("Furnish this room"){tab="Catalogue"}.buttonStyle(.bordered).tint(gold)
         }
     }
-    var mansionMap:some View {
-        VStack(alignment:.leading,spacing:20){
-            HStack {
-                Label("\(estate.unlocked) of 12 rooms open",systemImage:"door.left.hand.open").foregroundStyle(gold)
-                Spacer()
-                Text("\(estate.ledger.purchases.count) collected items").foregroundStyle(.secondary)
+    var wardrobe:some View {
+        let profile=Binding<AuthorProfile>(get:{estate.ledger.author ?? AuthorProfile()},set:{estate.ledger.author=$0;estate.save()})
+        return VStack(alignment:.leading,spacing:18){
+            card {
+                Picker("Skin tone",selection:profile.skin){ForEach(0..<4){i in Text(["Fair","Warm","Brown","Deep"][i]).tag(i)}}.pickerStyle(.segmented)
+                Picker("Hair colour",selection:profile.hair){ForEach(0..<4){i in Text(["Dark brown","Chestnut","Blond","Black"][i]).tag(i)}}.pickerStyle(.segmented)
+                Picker("Clothing",selection:profile.outfit){ForEach(0..<4){i in Text(["Forest","Burgundy","Tobacco","Navy"][i]).tag(i)}}.pickerStyle(.segmented)
+                Picker("Style",selection:profile.style){Text("Tailored").tag(0);Text("Casual").tag(1)}.pickerStyle(.segmented)
+                EstateRoom3D(index:0,purchases:[],unlocked:1,author:profile.wrappedValue,firstPerson:false,movement:.zero,onDoor:{_ in})
+                    .frame(height:330).clipShape(RoundedRectangle(cornerRadius:12))
+                Text("Appearance changes are saved automatically. Drag the preview to turn your author.").font(.caption).foregroundStyle(.secondary)
             }
-            ProgressView(value:Double(estate.unlocked),total:12).tint(gold)
-            floorMap("Ground floor",indices:[0,1,3,4,5,9])
-            floorMap("Upper floor",indices:[2,6,7,8,10,11])
-            Text("Tap any room to inspect its interior. Locked rooms can be previewed, but cannot be furnished until their month.").font(.footnote).foregroundStyle(.secondary)
+            Button("Explore the estate"){selectedRoom=min(selectedRoom,estate.unlocked-1);exploring=true}.buttonStyle(.borderedProminent).tint(gold).foregroundStyle(ink)
         }
-    }
-    func floorMap(_ name:String,indices:[Int])->some View {
-        VStack(alignment:.leading,spacing:8){
-            Text(name).font(.system(size:25,weight:.semibold,design:.serif))
-            VStack(spacing:3){
-                HStack(spacing:3){ForEach(Array(indices.prefix(3)),id:\.self){i in mapRoom(i)}}
-                HStack {
-                    Image(systemName:"stairs").foregroundStyle(gold)
-                    Spacer()
-                    Text("Central gallery").font(.caption.weight(.medium)).tracking(1)
-                    Spacer()
-                    Image(systemName:"stairs").foregroundStyle(gold)
-                }.padding(.horizontal,12).frame(height:32).background(Color(red:0.29,green:0.23,blue:0.17))
-                HStack(spacing:3){ForEach(Array(indices.suffix(3)),id:\.self){i in mapRoom(i)}}
-            }.padding(4).background(gold.opacity(0.65)).clipShape(RoundedRectangle(cornerRadius:9))
-        }
-    }
-    func mapRoom(_ i:Int)->some View {
-        let open=i<estate.unlocked
-        let owned=estate.ledger.purchases.filter{$0.room==i}
-        return Button {selectedRoom=i;tab="Mansion"} label:{
-            VStack(alignment:.leading,spacing:4){
-                EstateRoomScene(index:i,purchases:owned)
-                    .overlay(alignment:.topTrailing){
-                        if !open {Image(systemName:"lock.fill").font(.caption).padding(6).background(.black.opacity(0.8),in:Circle()).foregroundStyle(gold).padding(4)}
-                    }.opacity(open ? 1:0.53)
-                Text(rooms[i]).font(.caption.weight(.semibold)).lineLimit(2)
-                Text(open ? "\(owned.count) items":Calendar.current.monthSymbols[i]).font(.caption2).foregroundStyle(open ? gold:.secondary)
-            }.padding(6).frame(maxWidth:.infinity,alignment:.leading).background(panel)
-        }.buttonStyle(.plain).accessibilityLabel("\(rooms[i]), \(open ? "unlocked":"locked")")
     }
     var shop:some View {
         VStack(alignment:.leading,spacing:16){
             HStack {
                 Picker("Furnish room",selection:$selectedRoom){ForEach(0..<estate.unlocked,id:\.self){Text(rooms[$0]).tag($0)}}.pickerStyle(.menu).tint(gold)
                 Spacer()
-                Button("View room"){tab="Mansion"}.buttonStyle(.bordered).tint(gold)
+                Button("View room"){exploring=true}.buttonStyle(.bordered).tint(gold)
             }
-            EstateRoomScene(index:selectedRoom,purchases:estate.ledger.purchases.filter{$0.room==selectedRoom})
+
             LazyVGrid(columns:[GridItem(.adaptive(minimum:185))],spacing:12){
                 ForEach(catalog){item in
                     card{VStack(alignment:.leading,spacing:12){
@@ -887,25 +828,82 @@ struct EstateView: View {
             if estate.ledger.days.values.allSatisfy({$0.entries.isEmpty}){Text("Your completed quests and photographic evidence will appear here.").foregroundStyle(.secondary)}
         }
     }
-    var routines:some View {
-        VStack(alignment:.leading,spacing:15){
-            Button("Add a quest"){title="";addQuest=true}.buttonStyle(.borderedProminent).tint(gold).foregroundStyle(ink)
-            ForEach(estate.ledger.quests){q in card{HStack{
-                VStack(alignment:.leading){Text(q.title).font(.headline);Text("\(q.group) · \(q.points) Quills · \(q.photo ? "Photo":"Self-confirmed")").font(.caption).foregroundStyle(.secondary)}
-                Spacer();Button(role:.destructive){estate.remove(q)}label:{Image(systemName:"trash")}.buttonStyle(.borderless)
-            }}}
+}
+
+struct QuestEditor:View {
+    @ObservedObject var estate:Estate
+    @Environment(\.dismiss) var dismiss
+    @State var quest:Quest?
+    @State var routine:HabitRoutine?
+    var body:some View {
+        NavigationStack {
+            List {
+                Section("Standalone habits") {
+                    ForEach(estate.ledger.quests.filter{q in !estate.routines.contains{$0.id==q.group}}){q in habitRow(q)}
+                    Button("Add habit"){quest=Quest(title:"",group:"Daytime",points:10,photo:false)}
+                }
+                ForEach(estate.routines){r in
+                    Section {
+                        ForEach(estate.ledger.quests.filter{$0.group==r.id}){q in habitRow(q)}
+                        Button("Add habit to routine"){quest=Quest(title:"",group:r.id,points:10,photo:false)}
+                        Button("Edit routine"){routine=r}
+                        Button("Remove routine (keep habits)",role:.destructive){estate.removeRoutine(r)}
+                    } header:{Text("\(r.title) · +\(r.bonus) completion bonus")}
+                }
+                Button("Add routine"){routine=HabitRoutine(title:"")}
+            }.navigationTitle("Edit quests").toolbar{ToolbarItem(placement:.confirmationAction){Button("Done"){dismiss()}}}
+            .sheet(item:$quest){q in HabitForm(estate:estate,original:q)}
+            .sheet(item:$routine){r in RoutineForm(estate:estate,original:r)}
         }
     }
-    var newQuest:some View {
-        NavigationStack {Form{
-            TextField("Habit name",text:$title)
-            Picker("Routine",selection:$group){ForEach(["Morning","Daytime","Evening"],id:\.self){Text($0)}}
-            Stepper("\(points) Quills",value:$points,in:5...50,step:5)
-            Toggle("Require camera proof",isOn:$proof)
-            Button("Save quest"){estate.add(Quest(title:title.trimmingCharacters(in:.whitespacesAndNewlines),group:group,points:points,photo:proof));addQuest=false}.disabled(title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-        }.navigationTitle("New Quest").toolbar{ToolbarItem(placement:.cancellationAction){Button("Cancel"){addQuest=false}}}}
+    func habitRow(_ q:Quest)->some View{
+        HStack {
+            Button {quest=q} label:{VStack(alignment:.leading){Text(q.title);Text("\(q.points) Quills · \(q.photo ? "Camera proof":"Self-confirmed")").font(.caption).foregroundStyle(.secondary)}}.buttonStyle(.plain)
+            Spacer()
+            Button(role:.destructive){estate.remove(q)}label:{Image(systemName:"trash")}.buttonStyle(.borderless)
+        }
     }
 }
-@main struct LiteraryEstateApp: App {
-    var body:some Scene {WindowGroup{EstateView()}}
+struct HabitForm:View {
+    @ObservedObject var estate:Estate
+    @Environment(\.dismiss) var dismiss
+    @State var draft:Quest
+    init(estate:Estate,original:Quest){self.estate=estate;_draft=State(initialValue:original)}
+    var body:some View {
+        NavigationStack {
+            Form {
+                TextField("Habit name",text:$draft.title)
+                Picker("Routine",selection:$draft.group){Text("Standalone").tag("Daytime");ForEach(estate.routines){r in Text(r.title).tag(r.id)}}
+                Stepper("\(draft.points) Quills",value:$draft.points,in:5...100,step:5)
+                Toggle("Require camera proof",isOn:$draft.photo)
+                Section("Repeat on"){
+                    ForEach(1...7,id:\.self){day in
+                        Toggle(Calendar.current.weekdaySymbols[day-1],isOn:Binding(get:{draft.weekdays?.contains(day) ?? true},set:{on in
+                            var ds=Set(draft.weekdays ?? Array(1...7));if on {ds.insert(day)}else{ds.remove(day)};draft.weekdays=ds.sorted()
+                        }))
+                    }
+                }
+            }.navigationTitle("Habit").toolbar{
+                ToolbarItem(placement:.cancellationAction){Button("Cancel"){dismiss()}}
+                ToolbarItem(placement:.confirmationAction){Button("Save"){draft.title=draft.title.trimmingCharacters(in:.whitespacesAndNewlines);estate.upsert(draft);dismiss()}.disabled(draft.title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)}
+            }
+        }
+    }
 }
+struct RoutineForm:View {
+    @ObservedObject var estate:Estate
+    @Environment(\.dismiss) var dismiss
+    @State var draft:HabitRoutine
+    init(estate:Estate,original:HabitRoutine){self.estate=estate;_draft=State(initialValue:original)}
+    var body:some View {
+        NavigationStack{Form{
+            TextField("Routine name",text:$draft.title)
+            Stepper("\(draft.bonus) Quills for completing routine",value:$draft.bonus,in:0...100,step:5)
+            Text("Save the routine, then add its individual habits on the Edit Quests page.").font(.caption).foregroundStyle(.secondary)
+        }.navigationTitle("Routine").toolbar{
+            ToolbarItem(placement:.cancellationAction){Button("Cancel"){dismiss()}}
+            ToolbarItem(placement:.confirmationAction){Button("Save"){draft.title=draft.title.trimmingCharacters(in:.whitespacesAndNewlines);estate.upsertRoutine(draft);dismiss()}.disabled(draft.title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)}
+        }}
+    }
+}
+@main struct LiteraryEstateApp: App {var body:some Scene {WindowGroup{EstateView()}}}
