@@ -738,29 +738,60 @@ struct EstateView: View {
     }
     func icon(_ t:String)->String {["Quests":"checkmark.seal","Explore":"building.columns","Wardrobe":"tshirt","Catalogue":"bag","Journal":"book.closed","Routines":"list.bullet.rectangle"][t] ?? "circle"}
     func card<Content:View>(@ViewBuilder _ content:()->Content)->some View {content().padding(18).frame(maxWidth:.infinity,alignment:.leading).background(panel,in:RoundedRectangle(cornerRadius:14))}
-    var quests:some View {
-        VStack(alignment:.leading,spacing:16){
-            card {
-                let d=estate.day
-                Text("\(d.entries.count) / \(d.planned.count) quests completed").font(.title2.bold())
-                ProgressView(value:Double(d.entries.count),total:Double(max(1,d.planned.count))).tint(gold)
-                Toggle("Planned rest / illness day (no penalties)",isOn:Binding(get:{estate.day.rest},set:{_ in estate.restToggle()})).tint(gold)
-            }
-            ForEach(estate.routines.map(\.id)+["Daytime"]+Array(Set(estate.day.planned.map(\.group)).subtracting(Set(estate.routines.map(\.id)+["Daytime"]))).sorted(),id:\.self){g in
-                Text(estate.routines.first{$0.id==g}?.title ?? "Standalone habits").font(.title2.bold()).foregroundStyle(gold)
-                ForEach(estate.day.planned.filter{$0.group==g}){q in
-                    let done=estate.day.entries.contains{$0.quest==q.id}
-                    card{HStack {
-                        Image(systemName:done ? "checkmark.circle.fill":q.photo ? "camera.fill":"circle").font(.title2).foregroundStyle(done ? .green:gold)
-                        VStack(alignment:.leading){Text(q.title).font(.headline);Text(q.photo ? "Camera proof required · date recorded":"Self-confirmation").font(.caption).foregroundStyle(.secondary)}
-                        Spacer();Text("+\(q.points)").foregroundStyle(gold)
-                        Button(done ? "Done":q.photo ? "Capture":"Complete"){
-                            if q.photo {if UIImagePickerController.isSourceTypeAvailable(.camera){cameraQuest=q}else{estate.message="Camera unavailable on this device."}}
-                            else {estate.complete(q)}
-                        }.buttonStyle(.borderedProminent).tint(gold).foregroundStyle(ink).disabled(done)
-                    }}
+    var questGroupIDs: [String] {
+        let routineIDs: [String] = estate.routines.map { $0.id }
+        let known: [String] = routineIDs + ["Daytime"]
+        let knownSet = Set(known)
+        let plannedGroups = Set(estate.day.planned.map { $0.group })
+        let extras = plannedGroups.subtracting(knownSet).sorted()
+        return known + extras
+    }
+    var questProgress: some View {
+        let d = estate.day
+        let rest = Binding<Bool>(get: { estate.day.rest }, set: { _ in estate.restToggle() })
+        return card {
+            Text("\(d.entries.count) / \(d.planned.count) quests completed").font(.title2.bold())
+            ProgressView(value: Double(d.entries.count), total: Double(max(1,d.planned.count))).tint(gold)
+            Toggle("Planned rest / illness day (no penalties)", isOn: rest).tint(gold)
+        }
+    }
+    func questRow(_ q: Quest) -> some View {
+        let done: Bool = estate.day.entries.contains { $0.quest == q.id }
+        let symbol: String = done ? "checkmark.circle.fill" : (q.photo ? "camera.fill" : "circle")
+        let color: Color = done ? Color.green : gold
+        let title: String = done ? "Done" : (q.photo ? "Capture" : "Complete")
+        return card {
+            HStack {
+                Image(systemName: symbol).font(.title2).foregroundStyle(color)
+                VStack(alignment: .leading) {
+                    Text(q.title).font(.headline)
+                    Text(q.photo ? "Camera proof required · date recorded" : "Self-confirmation").font(.caption).foregroundStyle(.secondary)
                 }
+                Spacer()
+                Text("+\(q.points)").foregroundStyle(gold)
+                Button(title) { completeQuest(q) }
+                    .buttonStyle(.borderedProminent).tint(gold).foregroundStyle(ink).disabled(done)
             }
+        }
+    }
+    func completeQuest(_ q: Quest) {
+        if q.photo {
+            if UIImagePickerController.isSourceTypeAvailable(.camera) { cameraQuest=q }
+            else { estate.message="Camera unavailable on this device." }
+        } else { estate.complete(q) }
+    }
+    func questSection(_ groupID: String) -> some View {
+        let name = estate.routines.first { $0.id == groupID }?.title ?? "Standalone habits"
+        let planned: [Quest] = estate.day.planned.filter { $0.group == groupID }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(name).font(.title2.bold()).foregroundStyle(gold)
+            ForEach(planned) { q in questRow(q) }
+        }
+    }
+    var quests: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            questProgress
+            ForEach(questGroupIDs, id: \.self) { groupID in questSection(groupID) }
             Text("Uncompleted quests incur 5 Quills each, plus 20 if fewer than half are completed. The daily deduction is capped at 30. Rest days are exempt. The penalty starts January 1, 2027, and is settled when you reopen the app.").font(.footnote).foregroundStyle(.secondary)
         }
     }
