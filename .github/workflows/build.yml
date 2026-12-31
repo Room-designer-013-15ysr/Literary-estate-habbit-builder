@@ -1,0 +1,97 @@
+
+name: Build iPad IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Compile for iPadOS 18
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p Payload/LiteraryEstate.app
+
+          xcrun --sdk iphoneos swiftc \
+            -swift-version 5 \
+            -parse-as-library \
+            -O \
+            -target arm64-apple-ios18.0 \
+            -sdk "$SDK" \
+            Estate.swift \
+            -o Payload/LiteraryEstate.app/LiteraryEstate
+
+          cat > Payload/LiteraryEstate.app/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleIdentifier</key>
+              <string>com.literaryestate.chronicle</string>
+              <key>CFBundleName</key>
+              <string>LiteraryEstate</string>
+              <key>CFBundleDisplayName</key>
+              <string>Literary Estate</string>
+              <key>CFBundleExecutable</key>
+              <string>LiteraryEstate</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleVersion</key>
+              <string>1</string>
+              <key>CFBundleShortVersionString</key>
+              <string>1.0</string>
+              <key>CFBundleInfoDictionaryVersion</key>
+              <string>6.0</string>
+              <key>MinimumOSVersion</key>
+              <string>18.0</string>
+              <key>LSRequiresIPhoneOS</key>
+              <true/>
+              <key>CFBundleSupportedPlatforms</key>
+              <array>
+                  <string>iPhoneOS</string>
+              </array>
+              <key>UIDeviceFamily</key>
+              <array>
+                  <integer>2</integer>
+              </array>
+              <key>NSCameraUsageDescription</key>
+              <string>Capture private photographic evidence for completed quests.</string>
+              <key>UILaunchScreen</key>
+              <dict/>
+              <key>UISupportedInterfaceOrientations~ipad</key>
+              <array>
+                  <string>UIInterfaceOrientationPortrait</string>
+                  <string>UIInterfaceOrientationPortraitUpsideDown</string>
+                  <string>UIInterfaceOrientationLandscapeLeft</string>
+                  <string>UIInterfaceOrientationLandscapeRight</string>
+              </array>
+          </dict>
+          </plist>
+          PLIST
+
+          plutil -lint Payload/LiteraryEstate.app/Info.plist
+
+          codesign --force --sign - Payload/LiteraryEstate.app
+          codesign --verify --verbose Payload/LiteraryEstate.app
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            Payload LiteraryEstate.ipa
+
+          unzip -t LiteraryEstate.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiteraryEstate-IPA
+          path: LiteraryEstate.ipa
